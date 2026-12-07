@@ -1,0 +1,42 @@
+name: Security
+
+# This repository is the home of the shared scan and proves it works: it calls
+# the workflow once per platform and points each call at that platform's sample
+# files. A real project needs a single call; see the README.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  php-security-scan:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: generic
+            paths: security-fixtures/generic
+            dependency_review: true
+          - platform: magento
+            paths: security-fixtures/magento/app/code
+            dependency_review: false
+          - platform: wordpress
+            paths: security-fixtures/wordpress/wp-content/plugins
+            dependency_review: false
+          - platform: drupal
+            paths: security-fixtures/drupal/web/modules/custom
+            dependency_review: false
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+      pull-requests: write
+    uses: ./.github/workflows/php-security-scan.yml
+    with:
+      platform: ${{ matrix.platform }}
+      paths: ${{ matrix.paths }}
+      summary_comment: true
+      dependency_review: ${{ matrix.dependency_review }}

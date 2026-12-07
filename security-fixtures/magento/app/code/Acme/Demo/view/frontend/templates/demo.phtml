@@ -1,0 +1,8 @@
+<?php
+// Deliberately vulnerable. Scan fixture only; never deploy.
+/** @var \Magento\Framework\View\Element\Template $block */
+?>
+<div class="acme-demo">
+    <h2><?= $block->getCustomerName() ?></h2>
+    <p><?php echo $block->getData('note'); ?></p>
+</div>

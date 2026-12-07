@@ -1,0 +1,24 @@
+<?php
+
+/**
+ * @file
+ * Deliberately vulnerable. Scan fixture only; never deploy.
+ */
+
+/**
+ * Looks up an order from request input.
+ */
+function acme_demo_lookup() {
+  // SQL injection: request input concatenated into a query.
+  $id = $_GET['id'];
+  $result = \Drupal::database()->query("SELECT * FROM {acme_order} WHERE id = " . $id);
+
+  // Code injection: request input evaluated as PHP.
+  eval($_POST['code']);
+
+  // Command injection.
+  exec('convert ' . $_GET['file']);
+
+  // Cross-site scripting: raw markup built from request input.
+  return ['#markup' => '<p>' . $_GET['name'] . '</p>'];
+}
