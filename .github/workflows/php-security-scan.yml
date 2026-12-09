@@ -4,9 +4,11 @@ name: PHP security scan
 # setting; see the README for a caller example. Everything it needs is inline
 # so the file can move to a central repository unchanged.
 #
-# Findings are reported through GitHub code scanning and never fail the check.
-# A scanner that cannot run does fail it, so a broken scan is not mistaken for
-# a clean one.
+# Findings never fail the check. Where the repository has GitHub code scanning
+# they are uploaded to it; everywhere they are listed in the run summary, and
+# without code scanning the raw results are also attached to the run. A scanner
+# that cannot run does fail the check, so a broken scan is not mistaken for a
+# clean one.
 
 on:
   workflow_call:
@@ -27,10 +29,14 @@ on:
         description: "PHP version used to run PHP_CodeSniffer"
         type: string
         default: "8.3"
+      code_scanning:
+        description: "Upload findings to GitHub code scanning: auto (when the repository has it), true or false"
+        type: string
+        default: auto
       dependency_review:
-        description: "Flag vulnerable Composer packages a pull request introduces"
-        type: boolean
-        default: true
+        description: "Flag vulnerable Composer packages a pull request introduces: auto (when the repository supports it), true or false"
+        type: string
+        default: auto
 
 permissions: {}
 
@@ -43,6 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       # actions: read is needed by the SARIF upload in private repositories.
+      # security-events is used only where code scanning is available.
       actions: read
       contents: read
       security-events: write
@@ -86,6 +93,32 @@ jobs:
             echo "::warning::None of the scan paths exist, so nothing was scanned."
           fi
 
+      # Code scanning is free on public repositories but a paid feature on
+      # private ones, and an upload to a repository without it fails. Only the
+      # API's explicit "not enabled" answer skips the upload; any other error
+      # leaves it on, so a real upload problem still fails the check.
+      - name: Check for code scanning
+        id: code-scanning
+        if: steps.targets.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CODE_SCANNING: ${{ inputs.code_scanning }}
+        run: |
+          case "$CODE_SCANNING" in
+            true|false) upload="$CODE_SCANNING" ;;
+            auto)
+              upload=true
+              if ! response=$(gh api "repos/$REPO/code-scanning/alerts?per_page=1" 2>&1) \
+                && grep -qiE 'must be enabled|not enabled' <<< "$response"; then
+                upload=false
+                echo "::notice::Code scanning is not available on this repository, so findings are reported in the run summary and attached to the run instead."
+              fi
+              ;;
+            *) echo "::error::Unknown code_scanning value '$CODE_SCANNING'. Use auto, true or false."; exit 1 ;;
+          esac
+          echo "upload=$upload" >> "$GITHUB_OUTPUT"
+
       - name: Run Semgrep
         if: steps.targets.outputs.found == 'true'
         run: |
@@ -113,7 +146,7 @@ jobs:
             "${targets[@]}" "${extra[@]}"
 
       - name: Upload Semgrep results
-        if: steps.targets.outputs.found == 'true'
+        if: steps.targets.outputs.found == 'true' && steps.code-scanning.outputs.upload == 'true'
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ runner.temp }}/semgrep.sarif
@@ -245,11 +278,72 @@ jobs:
           PY
 
       - name: Upload PHP_CodeSniffer results
-        if: steps.targets.outputs.found == 'true' && inputs.platform != 'generic'
+        if: steps.targets.outputs.found == 'true' && inputs.platform != 'generic' && steps.code-scanning.outputs.upload == 'true'
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: ${{ runner.temp }}/phpcs.sarif
           category: phpcs-${{ inputs.platform }}
+
+      - name: Write run summary
+        if: steps.targets.outputs.found == 'true'
+        run: |
+          python3 - "$RUNNER_TEMP/semgrep.sarif" "$RUNNER_TEMP/phpcs.sarif" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import os
+          import sys
+
+          MAX_ROWS = 200
+          platform = os.environ.get("PLATFORM", "")
+
+          def cell(text):
+              text = " ".join(str(text).split())
+              text = text.replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
+              return text if len(text) <= 200 else text[:197] + "..."
+
+          findings = []
+          for sarif_path in sys.argv[1:]:
+              if not os.path.exists(sarif_path):
+                  continue
+              with open(sarif_path) as handle:
+                  sarif = json.load(handle)
+              for run in sarif.get("runs", []):
+                  tool = run.get("tool", {}).get("driver", {}).get("name", "scanner")
+                  for result in run.get("results", []):
+                      locations = result.get("locations") or [{}]
+                      physical = locations[0].get("physicalLocation", {})
+                      path = physical.get("artifactLocation", {}).get("uri", "")
+                      line = physical.get("region", {}).get("startLine", 1)
+                      rule = result.get("ruleId", "").split(".")[-1] if tool.lower().startswith("semgrep") else result.get("ruleId", "")
+                      findings.append((path, line, tool, rule, result.get("message", {}).get("text", "")))
+
+          findings.sort()
+          print(f"### PHP security scan ({platform})")
+          print()
+          if findings:
+              print(f"{len(findings)} finding(s). These do not fail the check.")
+              print()
+              print("| File | Line | Tool | Rule | Finding |")
+              print("|---|---|---|---|---|")
+              for path, line, tool, rule, message in findings[:MAX_ROWS]:
+                  print(f"| `{cell(path)}` | {line} | {cell(tool)} | `{cell(rule)}` | {cell(message)} |")
+              if len(findings) > MAX_ROWS:
+                  print()
+                  print(f"Showing the first {MAX_ROWS}. The full list is in the scan results.")
+          else:
+              print("No findings.")
+          PY
+
+      # Without code scanning the raw results would otherwise be lost when the
+      # runner is discarded.
+      - name: Attach results to the run
+        if: steps.targets.outputs.found == 'true' && steps.code-scanning.outputs.upload != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: php-security-scan-${{ inputs.platform }}
+          path: |
+            ${{ runner.temp }}/semgrep.sarif
+            ${{ runner.temp }}/phpcs.sarif
+          overwrite: true
 
       - name: Post summary comment
         if: inputs.summary_comment && github.event_name == 'pull_request' && steps.targets.outputs.found == 'true'
@@ -315,7 +409,7 @@ jobs:
               for path, line, tool, rule, message in findings[:MAX_ROWS]:
                   lines.append(f"| `{cell(path)}` | {line} | {cell(tool)} | `{cell(rule)}` | {cell(message)} |")
               if len(findings) > MAX_ROWS:
-                  lines += ["", f"Showing the first {MAX_ROWS}. The full list is in the code scanning results."]
+                  lines += ["", f"Showing the first {MAX_ROWS}. The full list is in the run summary."]
           else:
               lines.append("No findings in files this pull request touches.")
 
@@ -334,7 +428,7 @@ jobs:
 
   dependency-review:
     name: Dependency review
-    if: inputs.dependency_review && github.event_name == 'pull_request'
+    if: inputs.dependency_review != 'false' && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -344,9 +438,36 @@ jobs:
         with:
           persist-credentials: false
 
+      # Dependency review has the same licensing as code scanning: free on
+      # public repositories, paid on private ones, and the action fails where
+      # it is missing. Only the API's explicit "not supported" answer skips it.
+      - name: Check for dependency review
+        id: support
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DEPENDENCY_REVIEW: ${{ inputs.dependency_review }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          case "$DEPENDENCY_REVIEW" in
+            true) run=true ;;
+            auto)
+              run=true
+              if ! response=$(gh api "repos/$REPO/dependency-graph/compare/$BASE_SHA...$HEAD_SHA" 2>&1) \
+                && grep -qiE 'not supported|must be enabled|not enabled' <<< "$response"; then
+                run=false
+                echo "::notice::Dependency review is not available on this repository, so it was skipped."
+              fi
+              ;;
+            *) echo "::error::Unknown dependency_review value '$DEPENDENCY_REVIEW'. Use auto, true or false."; exit 1 ;;
+          esac
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
       # Reports only vulnerable packages the pull request adds or upgrades
       # into. warn-only keeps findings from failing the check.
       - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        if: steps.support.outputs.run == 'true'
         with:
           warn-only: true
           license-check: false

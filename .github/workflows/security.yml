@@ -22,16 +22,16 @@ jobs:
         include:
           - platform: generic
             paths: security-fixtures/generic
-            dependency_review: true
+            dependency_review: "auto"
           - platform: magento
             paths: security-fixtures/magento/app/code
-            dependency_review: false
+            dependency_review: "false"
           - platform: wordpress
             paths: security-fixtures/wordpress/wp-content/plugins
-            dependency_review: false
+            dependency_review: "false"
           - platform: drupal
             paths: security-fixtures/drupal/web/modules/custom
-            dependency_review: false
+            dependency_review: "false"
     permissions:
       actions: read
       contents: read
