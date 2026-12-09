@@ -1,4 +1,4 @@
-# code-scanning
+# code-scanning-php
 
 A shared GitHub Actions workflow that scans PHP projects for security problems.
 
@@ -47,7 +47,7 @@ jobs:
       contents: read
       security-events: write
       pull-requests: write
-    uses: rg-afsvc/code-scanning/.github/workflows/php-security-scan.yml@main
+    uses: reingold-org/code-scanning-php/.github/workflows/php-security-scan.yml@main
     with:
       platform: magento
 ```
@@ -93,11 +93,6 @@ everything.
 - The calling job grants the four permissions shown above even where code
   scanning is unavailable; GitHub refuses to start the workflow otherwise.
 - The organisation's allowed Actions list includes `shivammathur/setup-php`.
-- This repository's Actions access setting allows other repositories in the
-  organisation to use its workflows (Settings > Actions > General > Access).
-  Until that is switched on, a project needs its own copy of
-  `php-security-scan.yml` and calls it with
-  `uses: ./.github/workflows/php-security-scan.yml`.
 
 ## Sample files
 
