@@ -26,19 +26,19 @@ jobs:
           - platform: generic
             paths: security-fixtures/generic
             dependency_review: "auto"
-            fail_on: none
+            fail_on: "none"
           - platform: magento
             paths: security-fixtures/magento/app/code
             dependency_review: "auto"
-            fail_on: error
+            fail_on: "error"
           - platform: wordpress
             paths: security-fixtures/wordpress/wp-content/plugins
             dependency_review: "auto"
-            fail_on: none
+            fail_on: "none"
           - platform: drupal
             paths: security-fixtures/drupal/web/modules/custom
             dependency_review: "auto"
-            fail_on: none
+            fail_on: "none"
     permissions:
       actions: read
       contents: read
