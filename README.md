@@ -3,7 +3,8 @@
 A shared GitHub Actions workflow that scans PHP projects for security problems.
 
 In a project that uses it, every pull request and every push to `main` is
-scanned for security problems in PHP code. Findings never block a merge.
+scanned for security problems in PHP code. Findings do not block a merge
+unless the project sets `fail_on`.
 
 Where they appear depends on whether the repository has GitHub code scanning,
 which is free on public repositories and part of the paid Code Security
@@ -57,6 +58,7 @@ jobs:
 | `paths` | space-separated paths to scan | see below |
 | `summary_comment` | `true` to also post one summary comment on the PR | `false` |
 | `php_version` | PHP version used to run PHP_CodeSniffer | `8.3` |
+| `fail_on` | lowest severity that fails the check: `none`, `error`, `warning` or `note` | `none` |
 | `code_scanning` | `auto` uploads to code scanning when the repository has it; `true` always uploads and fails if it cannot; `false` never uploads | `auto` |
 | `dependency_review` | `auto` runs dependency review when the repository supports it; `true` always runs it and fails if it cannot; `false` turns it off | `auto` |
 
@@ -69,6 +71,19 @@ Default paths, chosen to cover the team's own code and skip core and vendor code
 
 WordPress projects usually keep third-party plugins next to their own, so set
 `paths` to the project's own theme and plugin folders.
+
+## Severity
+
+Each finding carries the severity its scanner gave it: `error`, `warning` or
+`note`. It is shown in the run summary and the pull request comment, most
+severe first. The two scanners do not mean quite the same thing by it. Semgrep's
+comes from the rule author's view of how serious the problem is;
+PHP_CodeSniffer's comes from the platform's coding standard.
+
+`fail_on` fails the check when any finding at that severity or above is left
+in the scanned paths, whether or not the pull request introduced it:
+`error` fails on errors only, `warning` on errors and warnings, and `note` on
+everything.
 
 ## Requirements
 

@@ -4,11 +4,11 @@ name: PHP security scan
 # setting; see the README for a caller example. Everything it needs is inline
 # so the file can move to a central repository unchanged.
 #
-# Findings never fail the check. Where the repository has GitHub code scanning
-# they are uploaded to it; everywhere they are listed in the run summary, and
-# without code scanning the raw results are also attached to the run. A scanner
-# that cannot run does fail the check, so a broken scan is not mistaken for a
-# clean one.
+# Findings do not fail the check unless the caller sets fail_on. Where
+# the repository has GitHub code scanning they are uploaded to it; everywhere
+# they are listed in the run summary, and without code scanning the raw results
+# are also attached to the run. A scanner that cannot run always fails the
+# check, so a broken scan is not mistaken for a clean one.
 
 on:
   workflow_call:
@@ -29,6 +29,10 @@ on:
         description: "PHP version used to run PHP_CodeSniffer"
         type: string
         default: "8.3"
+      fail_on:
+        description: "Lowest severity that fails the check: none, error, warning or note"
+        type: string
+        default: none
       code_scanning:
         description: "Upload findings to GitHub code scanning: auto (when the repository has it), true or false"
         type: string
@@ -57,6 +61,7 @@ jobs:
     env:
       PLATFORM: ${{ inputs.platform }}
       INPUT_PATHS: ${{ inputs.paths }}
+      FAIL_ON: ${{ inputs.fail_on }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,6 +76,11 @@ jobs:
             drupal)    defaults="web/modules/custom web/themes/custom" ;;
             generic)   defaults="." ;;
             *) echo "::error::Unknown platform '$PLATFORM'. Use magento, wordpress, drupal or generic."; exit 1 ;;
+          esac
+
+          case "$FAIL_ON" in
+            none|error|warning|note) ;;
+            *) echo "::error::Unknown fail_on value '$FAIL_ON'. Use none, error, warning or note."; exit 1 ;;
           esac
 
           read -r -a wanted <<< "${INPUT_PATHS:-$defaults}"
@@ -284,16 +294,23 @@ jobs:
           sarif_file: ${{ runner.temp }}/phpcs.sarif
           category: phpcs-${{ inputs.platform }}
 
+      # Severity is the scanner's own level for the finding: error, warning or
+      # note. Semgrep sets it on the rule and PHP_CodeSniffer on each finding.
+      # The findings are also saved as one list for the later steps.
       - name: Write run summary
+        id: summary
         if: steps.targets.outputs.found == 'true'
         run: |
-          python3 - "$RUNNER_TEMP/semgrep.sarif" "$RUNNER_TEMP/phpcs.sarif" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          python3 - "$RUNNER_TEMP/findings.json" "$RUNNER_TEMP/semgrep.sarif" "$RUNNER_TEMP/phpcs.sarif" \
+            >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json
           import os
           import sys
 
           MAX_ROWS = 200
+          SEVERITIES = ["error", "warning", "note"]
           platform = os.environ.get("PLATFORM", "")
+          fail_on = os.environ.get("FAIL_ON", "none")
 
           def cell(text):
               text = " ".join(str(text).split())
@@ -301,36 +318,68 @@ jobs:
               return text if len(text) <= 200 else text[:197] + "..."
 
           findings = []
-          for sarif_path in sys.argv[1:]:
+          for sarif_path in sys.argv[2:]:
               if not os.path.exists(sarif_path):
                   continue
               with open(sarif_path) as handle:
                   sarif = json.load(handle)
               for run in sarif.get("runs", []):
-                  tool = run.get("tool", {}).get("driver", {}).get("name", "scanner")
+                  driver = run.get("tool", {}).get("driver", {})
+                  tool = driver.get("name", "scanner")
+                  rule_levels = {
+                      rule.get("id"): rule.get("defaultConfiguration", {}).get("level")
+                      for rule in driver.get("rules", [])
+                  }
                   for result in run.get("results", []):
+                      rule_id = result.get("ruleId", "")
+                      # A finding without a level of its own takes its rule's,
+                      # and SARIF's default when neither is set is warning.
+                      level = result.get("level") or rule_levels.get(rule_id) or "warning"
                       locations = result.get("locations") or [{}]
                       physical = locations[0].get("physicalLocation", {})
-                      path = physical.get("artifactLocation", {}).get("uri", "")
-                      line = physical.get("region", {}).get("startLine", 1)
-                      rule = result.get("ruleId", "").split(".")[-1] if tool.lower().startswith("semgrep") else result.get("ruleId", "")
-                      findings.append((path, line, tool, rule, result.get("message", {}).get("text", "")))
+                      findings.append({
+                          "path": physical.get("artifactLocation", {}).get("uri", ""),
+                          "line": physical.get("region", {}).get("startLine", 1),
+                          "severity": level if level in ("error", "warning") else "note",
+                          "tool": tool,
+                          "rule": rule_id.split(".")[-1] if tool.lower().startswith("semgrep") else rule_id,
+                          "message": result.get("message", {}).get("text", ""),
+                      })
 
-          findings.sort()
+          findings.sort(key=lambda f: (SEVERITIES.index(f["severity"]), f["path"], f["line"], f["rule"]))
+          with open(sys.argv[1], "w") as handle:
+              json.dump(findings, handle)
+
+          counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES}
+          failing = SEVERITIES[:SEVERITIES.index(fail_on) + 1] if fail_on in SEVERITIES else []
+          blocking = sum(counts[s] for s in failing)
+
           print(f"### PHP security scan ({platform})")
           print()
           if findings:
-              print(f"{len(findings)} finding(s). These do not fail the check.")
+              breakdown = ", ".join(f"{counts[s]} {s}" for s in SEVERITIES if counts[s])
+              print(f"{len(findings)} finding(s): {breakdown}.")
               print()
-              print("| File | Line | Tool | Rule | Finding |")
-              print("|---|---|---|---|---|")
-              for path, line, tool, rule, message in findings[:MAX_ROWS]:
-                  print(f"| `{cell(path)}` | {line} | {cell(tool)} | `{cell(rule)}` | {cell(message)} |")
+              if not failing:
+                  print("Findings do not fail the check.")
+              elif blocking:
+                  print(f"{blocking} of them fail the check, which fails on `{fail_on}` and above.")
+              else:
+                  print(f"None of them fail the check, which fails on `{fail_on}` and above.")
+              print()
+              print("| File | Line | Severity | Tool | Rule | Finding |")
+              print("|---|---|---|---|---|---|")
+              for f in findings[:MAX_ROWS]:
+                  print(f"| `{cell(f['path'])}` | {f['line']} | {f['severity']} | {cell(f['tool'])} "
+                        f"| `{cell(f['rule'])}` | {cell(f['message'])} |")
               if len(findings) > MAX_ROWS:
                   print()
-                  print(f"Showing the first {MAX_ROWS}. The full list is in the scan results.")
+                  print(f"Showing the first {MAX_ROWS}, most severe first. The full list is in the scan results.")
           else:
               print("No findings.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as handle:
+              handle.write(f"blocking={blocking}\n")
           PY
 
       # Without code scanning the raw results would otherwise be lost when the
@@ -361,55 +410,42 @@ jobs:
             --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -n 1)
 
           python3 - "$marker" "$RUNNER_TEMP/changed-files.txt" "$RUNNER_TEMP/comment.md" \
-            "$RUNNER_TEMP/semgrep.sarif" "$RUNNER_TEMP/phpcs.sarif" <<'PY'
+            "$RUNNER_TEMP/findings.json" <<'PY'
           import json
           import os
           import sys
 
           MAX_ROWS = 50
-          marker, changed_path, comment_path = sys.argv[1:4]
+          marker, changed_path, comment_path, findings_path = sys.argv[1:5]
           platform = os.environ.get("PLATFORM", "")
+          fail_on = os.environ.get("FAIL_ON", "none")
 
           with open(changed_path) as handle:
               changed = {line.strip() for line in handle if line.strip()}
+          with open(findings_path) as handle:
+              findings = [f for f in json.load(handle) if f["path"] in changed]
 
           def cell(text):
               text = " ".join(str(text).split())
               text = text.replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
               return text if len(text) <= 200 else text[:197] + "..."
 
-          findings = []
-          for sarif_path in sys.argv[4:]:
-              if not os.path.exists(sarif_path):
-                  continue
-              with open(sarif_path) as handle:
-                  sarif = json.load(handle)
-              for run in sarif.get("runs", []):
-                  tool = run.get("tool", {}).get("driver", {}).get("name", "scanner")
-                  for result in run.get("results", []):
-                      locations = result.get("locations") or [{}]
-                      physical = locations[0].get("physicalLocation", {})
-                      path = physical.get("artifactLocation", {}).get("uri", "")
-                      if path not in changed:
-                          continue
-                      line = physical.get("region", {}).get("startLine", 1)
-                      rule = result.get("ruleId", "").split(".")[-1] if tool.lower().startswith("semgrep") else result.get("ruleId", "")
-                      findings.append((path, line, tool, rule, result.get("message", {}).get("text", "")))
-
-          findings.sort()
           lines = [marker, f"### PHP security scan ({platform})", ""]
           if findings:
               lines += [
                   f"{len(findings)} finding(s) in files this pull request touches. "
-                  "These do not block merging.",
+                  + ("These do not block merging." if fail_on == "none" else
+                     f"The check fails while any finding of severity `{fail_on}` or above "
+                     "remains in the scanned paths."),
                   "",
-                  "| File | Line | Tool | Rule | Finding |",
-                  "|---|---|---|---|---|",
+                  "| File | Line | Severity | Tool | Rule | Finding |",
+                  "|---|---|---|---|---|---|",
               ]
-              for path, line, tool, rule, message in findings[:MAX_ROWS]:
-                  lines.append(f"| `{cell(path)}` | {line} | {cell(tool)} | `{cell(rule)}` | {cell(message)} |")
+              for f in findings[:MAX_ROWS]:
+                  lines.append(f"| `{cell(f['path'])}` | {f['line']} | {f['severity']} | {cell(f['tool'])} "
+                               f"| `{cell(f['rule'])}` | {cell(f['message'])} |")
               if len(findings) > MAX_ROWS:
-                  lines += ["", f"Showing the first {MAX_ROWS}. The full list is in the run summary."]
+                  lines += ["", f"Showing the first {MAX_ROWS}, most severe first. The full list is in the run summary."]
           else:
               lines.append("No findings in files this pull request touches.")
 
@@ -425,6 +461,16 @@ jobs:
           else
             echo "No findings and no earlier comment; nothing to post."
           fi
+
+      # Last, so the findings are already uploaded, summarised and commented
+      # on by the time the job goes red.
+      - name: Fail on findings
+        if: steps.targets.outputs.found == 'true' && steps.summary.outputs.blocking != '0'
+        env:
+          BLOCKING: ${{ steps.summary.outputs.blocking }}
+        run: |
+          echo "::error::The scan reported $BLOCKING finding(s) of severity '$FAIL_ON' or above. They are listed in the run summary."
+          exit 1
 
   dependency-review:
     name: Dependency review
